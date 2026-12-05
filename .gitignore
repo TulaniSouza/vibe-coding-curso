@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+data/
+.streamlit/admin_credentials.json
+.streamlit/secrets.toml
