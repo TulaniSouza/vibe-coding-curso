@@ -45,6 +45,9 @@ def apply_app_styles():
             color: #68766d !important;
             opacity: 1;
         }
+        [data-testid="stNumberInput"] {
+            max-width: 220px;
+        }
         [data-testid="stImage"] img {
             display: block;
             width: 100%;
