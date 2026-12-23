@@ -1,6 +1,11 @@
 import os
+import hashlib
+import hmac
 import shutil
+import secrets
 import sqlite3
+import smtplib
+from email.message import EmailMessage
 from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
@@ -75,6 +80,16 @@ def _initialize_catalog(connection):
         connection.execute(
             "ALTER TABLE saboes ADD COLUMN ativo INTEGER NOT NULL DEFAULT 1 "
             "CHECK (ativo IN (0, 1))"
+        )
+    if "categoria" not in columns:
+        connection.execute(
+            "ALTER TABLE saboes ADD COLUMN categoria TEXT "
+            "NOT NULL DEFAULT 'Sabonete'"
+        )
+    if "peso_gramas" not in columns:
+        connection.execute(
+            "ALTER TABLE saboes ADD COLUMN peso_gramas INTEGER "
+            "NOT NULL DEFAULT 0 CHECK (peso_gramas >= 0)"
         )
     connection.execute(
         """
@@ -242,7 +257,7 @@ def publish_catalog():
     with get_connection() as connection:
         products = connection.execute(
             """
-            SELECT id, nome, botanico, descricao, preco
+            SELECT id, nome, botanico, descricao, preco, estoque, categoria, peso_gramas
             FROM saboes
             WHERE ativo = 1
             ORDER BY id DESC
@@ -272,10 +287,39 @@ def publish_catalog():
                 nome TEXT NOT NULL,
                 botanico TEXT NOT NULL,
                 descricao TEXT NOT NULL,
-                preco REAL NOT NULL
+                preco REAL NOT NULL,
+                categoria TEXT NOT NULL DEFAULT 'Sabonete',
+                peso_gramas INTEGER NOT NULL DEFAULT 0 CHECK (peso_gramas >= 0),
+                estoque INTEGER NOT NULL DEFAULT 0 CHECK (estoque >= 0),
+                disponivel INTEGER NOT NULL DEFAULT 0
+                    CHECK (disponivel IN (0, 1))
             )
             """
         )
+        public_columns = {
+            row[1]
+            for row in catalog.execute("PRAGMA table_info(saboes)").fetchall()
+        }
+        if "disponivel" not in public_columns:
+            catalog.execute(
+                "ALTER TABLE saboes ADD COLUMN disponivel INTEGER "
+                "NOT NULL DEFAULT 0 CHECK (disponivel IN (0, 1))"
+            )
+        if "categoria" not in public_columns:
+            catalog.execute(
+                "ALTER TABLE saboes ADD COLUMN categoria TEXT "
+                "NOT NULL DEFAULT 'Sabonete'"
+            )
+        if "peso_gramas" not in public_columns:
+            catalog.execute(
+                "ALTER TABLE saboes ADD COLUMN peso_gramas INTEGER "
+                "NOT NULL DEFAULT 0 CHECK (peso_gramas >= 0)"
+            )
+        if "estoque" not in public_columns:
+            catalog.execute(
+                "ALTER TABLE saboes ADD COLUMN estoque INTEGER "
+                "NOT NULL DEFAULT 0 CHECK (estoque >= 0)"
+            )
         catalog.execute(
             """
             CREATE TABLE IF NOT EXISTS fotos (
@@ -290,8 +334,10 @@ def publish_catalog():
         catalog.execute("DELETE FROM saboes")
         catalog.executemany(
             """
-            INSERT INTO saboes (id, nome, botanico, descricao, preco)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO saboes
+                (id, nome, botanico, descricao, preco, categoria, peso_gramas,
+                 estoque, disponivel)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 (
@@ -300,6 +346,10 @@ def publish_catalog():
                     row["botanico"],
                     row["descricao"],
                     row["preco"],
+                    row["categoria"],
+                    row["peso_gramas"],
+                    row["estoque"],
+                    1 if row["estoque"] > 0 else 0,
                 )
                 for row in products
             ],
@@ -321,6 +371,22 @@ def publish_catalog():
 def initialize_db():
     with get_connection() as connection:
         _initialize_catalog(connection)
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS clientes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                nome TEXT NOT NULL CHECK (length(trim(nome)) > 0),
+                email TEXT NOT NULL UNIQUE,
+                telefone TEXT NOT NULL DEFAULT '',
+                endereco TEXT NOT NULL DEFAULT '',
+                cep TEXT NOT NULL DEFAULT '',
+                ponto_referencia TEXT NOT NULL DEFAULT '',
+                password_salt TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                criado_em TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
         connection.execute(
             """
             CREATE TABLE IF NOT EXISTS movimentacoes_estoque (
@@ -356,6 +422,43 @@ def initialize_db():
             )
             """
         )
+        pedido_columns = {
+            row["name"]
+            for row in connection.execute("PRAGMA table_info(pedidos)").fetchall()
+        }
+        if "endereco" not in pedido_columns:
+            connection.execute(
+                "ALTER TABLE pedidos ADD COLUMN endereco TEXT NOT NULL DEFAULT ''"
+            )
+        if "ponto_referencia" not in pedido_columns:
+            connection.execute(
+                "ALTER TABLE pedidos ADD COLUMN ponto_referencia "
+                "TEXT NOT NULL DEFAULT ''"
+            )
+        if "cep" not in pedido_columns:
+            connection.execute(
+                "ALTER TABLE pedidos ADD COLUMN cep TEXT NOT NULL DEFAULT ''"
+            )
+        if "forma_pagamento" not in pedido_columns:
+            connection.execute(
+                "ALTER TABLE pedidos ADD COLUMN forma_pagamento "
+                "TEXT NOT NULL DEFAULT 'A confirmar'"
+            )
+        if "cliente_id" not in pedido_columns:
+            connection.execute(
+                "ALTER TABLE pedidos ADD COLUMN cliente_id INTEGER "
+                "REFERENCES clientes(id)"
+            )
+        if "pagamento_status" not in pedido_columns:
+            connection.execute(
+                "ALTER TABLE pedidos ADD COLUMN pagamento_status "
+                "TEXT NOT NULL DEFAULT 'Pendente'"
+            )
+        if "parcelas" not in pedido_columns:
+            connection.execute(
+                "ALTER TABLE pedidos ADD COLUMN parcelas INTEGER "
+                "NOT NULL DEFAULT 1 CHECK (parcelas >= 1)"
+            )
         connection.execute(
             """
             CREATE TABLE IF NOT EXISTS itens_pedido (
@@ -382,18 +485,59 @@ def initialize_db():
             )
             """
         )
+        finance_columns = {
+            row["name"]
+            for row in connection.execute("PRAGMA table_info(financeiro)").fetchall()
+        }
+        if "forma_pagamento" not in finance_columns:
+            connection.execute(
+                "ALTER TABLE financeiro ADD COLUMN forma_pagamento "
+                "TEXT NOT NULL DEFAULT 'Não informado'"
+            )
+        if "parcelas" not in finance_columns:
+            connection.execute(
+                "ALTER TABLE financeiro ADD COLUMN parcelas INTEGER "
+                "NOT NULL DEFAULT 1 CHECK (parcelas >= 1)"
+            )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS notificacoes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                pedido_id INTEGER REFERENCES pedidos(id) ON DELETE CASCADE,
+                canal TEXT NOT NULL,
+                destino TEXT NOT NULL,
+                assunto TEXT NOT NULL,
+                mensagem TEXT NOT NULL,
+                sucesso INTEGER NOT NULL DEFAULT 0 CHECK (sucesso IN (0, 1)),
+                erro TEXT NOT NULL DEFAULT '',
+                criado_em TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
     _migrate_legacy_data()
     publish_catalog()
 
 
-def add_sabao(nome, botanico, descricao, preco, estoque, fotos):
+def add_sabao(
+    nome,
+    botanico,
+    descricao,
+    preco,
+    estoque,
+    fotos,
+    categoria="Sabonete",
+    peso_gramas=0,
+):
+    if not isinstance(peso_gramas, int) or peso_gramas < 0:
+        raise ValueError("O peso deve ser informado em gramas e não pode ser negativo.")
     with get_connection() as connection:
         cursor = connection.execute(
             """
-            INSERT INTO saboes (nome, botanico, descricao, preco, estoque)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO saboes
+                (nome, botanico, descricao, preco, estoque, categoria, peso_gramas)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (nome, botanico, descricao, preco, estoque),
+            (nome, botanico, descricao, preco, estoque, categoria, peso_gramas),
         )
         sabao_id = cursor.lastrowid
         connection.executemany(
@@ -417,16 +561,35 @@ def add_sabao(nome, botanico, descricao, preco, estoque, fotos):
     return sabao_id
 
 
-def update_sabao(sabao_id, nome, botanico, descricao, preco, fotos=None):
+def update_sabao(
+    sabao_id,
+    nome,
+    botanico,
+    descricao,
+    preco,
+    fotos=None,
+    categoria="Sabonete",
+    peso_gramas=None,
+):
+    if peso_gramas is not None and (
+        not isinstance(peso_gramas, int) or peso_gramas < 0
+    ):
+        raise ValueError("O peso deve ser informado em gramas e não pode ser negativo.")
+    peso_update = "" if peso_gramas is None else ", peso_gramas = ?"
+    parameters = [nome, botanico, descricao, preco, categoria]
+    if peso_gramas is not None:
+        parameters.append(peso_gramas)
+    parameters.append(sabao_id)
     old_photo_paths = []
     with get_connection() as connection:
         cursor = connection.execute(
-            """
+            f"""
             UPDATE saboes
-            SET nome = ?, botanico = ?, descricao = ?, preco = ?
+            SET nome = ?, botanico = ?, descricao = ?, preco = ?, categoria = ?
+                {peso_update}
             WHERE id = ? AND ativo = 1
             """,
-            (nome, botanico, descricao, preco, sabao_id),
+            parameters,
         )
         if cursor.rowcount == 0:
             raise ValueError("Produto não encontrado ou arquivado.")
@@ -470,7 +633,10 @@ def restore_sabao(sabao_id):
 
 
 def list_saboes(include_inactive=False, include_stock=False):
-    fields = "s.id, s.nome, s.botanico, s.descricao, s.preco, s.ativo"
+    fields = (
+        "s.id, s.nome, s.botanico, s.descricao, s.preco, s.categoria, "
+        "s.peso_gramas, s.ativo"
+    )
     if include_stock:
         fields += ", s.estoque"
     where_clause = "" if include_inactive else "WHERE s.ativo = 1"
@@ -495,6 +661,8 @@ def list_saboes(include_inactive=False, include_stock=False):
                 "botanico": row["botanico"],
                 "descricao": row["descricao"],
                 "preco": row["preco"],
+                "categoria": row["categoria"],
+                "peso_gramas": int(row["peso_gramas"]),
                 "ativo": bool(row["ativo"]),
                 "fotos": [],
             },
@@ -552,7 +720,127 @@ def list_stock_movements(limit=100):
         ]
 
 
-def create_order(cliente, contato, observacao, itens):
+def normalize_phone(phone):
+    digits = "".join(character for character in phone if character.isdigit())
+    if digits.startswith("55") and len(digits) > 11:
+        digits = digits[2:]
+    return digits
+
+
+def register_customer(nome, email, telefone, endereco, cep, ponto_referencia, password):
+    nome = nome.strip()
+    email = email.strip().casefold()
+    if not nome:
+        raise ValueError("Informe seu nome completo.")
+    if "@" not in email or "." not in email.rsplit("@", 1)[-1]:
+        raise ValueError("Informe um e-mail válido.")
+    telefone_digits = normalize_phone(telefone)
+    cep_digits = "".join(character for character in cep if character.isdigit())
+    if len(telefone_digits) < 10:
+        raise ValueError("Informe um telefone válido.")
+    if len(cep_digits) != 8:
+        raise ValueError("Informe um CEP com 8 dígitos.")
+    if not endereco.strip():
+        raise ValueError("Informe seu endereço completo.")
+    if len(password) < 8:
+        raise ValueError("A senha da conta precisa ter pelo menos 8 caracteres.")
+
+    salt = secrets.token_bytes(16)
+    password_hash = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt, 600_000
+    ).hex()
+    try:
+        with get_connection() as connection:
+            cursor = connection.execute(
+                """
+                INSERT INTO clientes
+                    (nome, email, telefone, endereco, cep, ponto_referencia,
+                     password_salt, password_hash)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    nome,
+                    email,
+                    telefone_digits,
+                    endereco.strip(),
+                    cep_digits,
+                    ponto_referencia.strip(),
+                    salt.hex(),
+                    password_hash,
+                ),
+            )
+        return cursor.lastrowid
+    except sqlite3.IntegrityError as error:
+        raise ValueError("Já existe uma conta com este e-mail.") from error
+
+
+def authenticate_customer(email, password):
+    email = email.strip().casefold()
+    with get_connection() as connection:
+        row = connection.execute(
+            """
+            SELECT id, nome, email, telefone, endereco, cep, ponto_referencia,
+                   password_salt, password_hash
+            FROM clientes
+            WHERE email = ?
+            """,
+            (email,),
+        ).fetchone()
+    if row is None:
+        raise ValueError("E-mail ou senha incorretos.")
+    actual_hash = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), bytes.fromhex(row["password_salt"]), 600_000
+    ).hex()
+    if not hmac.compare_digest(actual_hash, row["password_hash"]):
+        raise ValueError("E-mail ou senha incorretos.")
+    return dict(row)
+
+
+def get_customer_by_id(customer_id):
+    with get_connection() as connection:
+        row = connection.execute(
+            """
+            SELECT id, nome, email, telefone, endereco, cep, ponto_referencia
+            FROM clientes
+            WHERE id = ?
+            """,
+            (customer_id,),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def list_customers():
+    with get_connection() as connection:
+        return [
+            dict(row)
+            for row in connection.execute(
+                """
+                SELECT c.id, c.nome, c.email, c.telefone, c.endereco, c.cep,
+                       c.ponto_referencia, c.criado_em,
+                       COUNT(p.id) AS quantidade_pedidos,
+                       COALESCE(SUM(p.total), 0) AS total_pedidos
+                FROM clientes AS c
+                LEFT JOIN pedidos AS p ON p.cliente_id = c.id
+                GROUP BY c.id
+                ORDER BY c.id DESC
+                """
+            ).fetchall()
+        ]
+
+
+def create_order(
+    cliente,
+    contato,
+    observacao,
+    itens,
+    endereco="",
+    ponto_referencia="",
+    cep="",
+    forma_pagamento="A confirmar",
+    cliente_id=None,
+    pagamento_status="Pendente",
+    parcelas=1,
+):
     if not cliente.strip():
         raise ValueError("Informe o nome do cliente.")
     quantities = {}
@@ -590,10 +878,25 @@ def create_order(cliente, contato, observacao, itens):
 
         cursor = connection.execute(
             """
-            INSERT INTO pedidos (cliente, contato, status, total, observacao)
-            VALUES (?, ?, 'novo', ?, ?)
+            INSERT INTO pedidos
+                (cliente, contato, status, total, observacao, endereco,
+                 ponto_referencia, cep, forma_pagamento, cliente_id,
+                 pagamento_status, parcelas)
+            VALUES (?, ?, 'novo', ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (cliente.strip(), contato.strip(), round(total, 2), observacao.strip()),
+            (
+                cliente.strip(),
+                contato.strip(),
+                round(total, 2),
+                observacao.strip(),
+                endereco.strip(),
+                ponto_referencia.strip(),
+                cep.strip(),
+                forma_pagamento.strip() or "A confirmar",
+                cliente_id,
+                pagamento_status.strip() or "Pendente",
+                int(parcelas),
+            ),
         )
         pedido_id = cursor.lastrowid
         for sabao_id, nome, quantidade, preco in product_lines:
@@ -617,6 +920,12 @@ def create_order(cliente, contato, observacao, itens):
                 """,
                 (sabao_id, -quantidade, f"Pedido #{pedido_id}", pedido_id),
             )
+    send_order_notification(
+        pedido_id,
+        f"Pedido #{pedido_id} recebido",
+        "Seu pedido foi recebido pela Saboaria Artesanal. "
+        "Use sua conta para acompanhar o andamento.",
+    )
     return pedido_id
 
 
@@ -625,7 +934,9 @@ def list_orders():
         rows = connection.execute(
             """
             SELECT p.id, p.cliente, p.contato, p.status, p.total, p.observacao,
-                   p.criado_em, i.sabao_id, i.nome_produto, i.quantidade,
+                   p.endereco, p.ponto_referencia, p.cep, p.forma_pagamento,
+                   p.pagamento_status, p.parcelas, p.cliente_id, p.criado_em,
+                   i.sabao_id, i.nome_produto, i.quantidade,
                    i.preco_unitario
             FROM pedidos AS p
             LEFT JOIN itens_pedido AS i ON i.pedido_id = p.id
@@ -644,7 +955,17 @@ def list_orders():
                 "status": row["status"],
                 "total": row["total"],
                 "observacao": row["observacao"],
+                "endereco": row["endereco"],
+                "ponto_referencia": row["ponto_referencia"],
+                "cep": row["cep"],
+                "forma_pagamento": row["forma_pagamento"],
+                "pagamento_status": row["pagamento_status"],
+                "parcelas": row["parcelas"],
+                "cliente_id": row["cliente_id"],
                 "criado_em": row["criado_em"],
+                "forma_pagamento": row["forma_pagamento"],
+                "pagamento_status": row["pagamento_status"],
+                "parcelas": row["parcelas"],
                 "itens": [],
             },
         )
@@ -658,6 +979,157 @@ def list_orders():
                 }
             )
     return list(pedidos.values())
+
+
+def get_order_tracking(pedido_id, contato):
+    if not isinstance(pedido_id, int) or pedido_id <= 0:
+        raise ValueError("Informe o número do pedido.")
+    if not contato.strip():
+        raise ValueError("Informe o WhatsApp ou telefone usado no pedido.")
+
+    with get_connection() as connection:
+        row = connection.execute(
+            """
+            SELECT id, cliente, contato, status, total, criado_em,
+                   forma_pagamento, pagamento_status, parcelas
+            FROM pedidos
+            WHERE id = ?
+            """,
+            (pedido_id,),
+        ).fetchone()
+        if row is None:
+            raise ValueError(
+                "Pedido não encontrado. Confira o número e o telefone informado."
+            )
+        contact_digits = normalize_phone(contato)
+        row_digits = normalize_phone(row["contato"])
+        if not contact_digits or contact_digits != row_digits:
+            raise ValueError(
+                "Pedido não encontrado. Confira o número e o telefone informado."
+            )
+
+        itens = connection.execute(
+            """
+            SELECT nome_produto, quantidade, preco_unitario
+            FROM itens_pedido
+            WHERE pedido_id = ?
+            ORDER BY id
+            """,
+            (pedido_id,),
+        ).fetchall()
+
+    return {
+        "id": row["id"],
+        "cliente": row["cliente"],
+        "contato": row["contato"],
+        "status": row["status"],
+        "total": row["total"],
+        "criado_em": row["criado_em"],
+        "forma_pagamento": row["forma_pagamento"],
+        "pagamento_status": row["pagamento_status"],
+        "parcelas": row["parcelas"],
+        "itens": [dict(item) for item in itens],
+    }
+
+
+def get_customer_orders(customer_id):
+    all_orders = list_orders()
+    return [
+        order for order in all_orders
+        if order["cliente_id"] == customer_id
+    ]
+
+
+def update_order_payment(pedido_id, forma_pagamento, pagamento_status, parcelas):
+    if forma_pagamento not in (
+        "A confirmar", "PIX", "Dinheiro", "Cartão na entrega", "Cartão"
+    ):
+        raise ValueError("Forma de pagamento inválida.")
+    if pagamento_status not in ("Pendente", "Pago", "Cancelado"):
+        raise ValueError("Status de pagamento inválido.")
+    if not isinstance(parcelas, int) or parcelas < 1 or parcelas > 24:
+        raise ValueError("Informe de 1 a 24 parcelas.")
+    with get_connection() as connection:
+        cursor = connection.execute(
+            """
+            UPDATE pedidos
+            SET forma_pagamento = ?, pagamento_status = ?, parcelas = ?
+            WHERE id = ?
+            """,
+            (forma_pagamento, pagamento_status, parcelas, pedido_id),
+        )
+        if cursor.rowcount == 0:
+            raise ValueError("Pedido não encontrado.")
+
+
+def send_order_notification(pedido_id, assunto, mensagem):
+    with get_connection() as connection:
+        row = connection.execute(
+            """
+            SELECT c.email, c.telefone
+            FROM pedidos AS p
+            LEFT JOIN clientes AS c ON c.id = p.cliente_id
+            WHERE p.id = ?
+            """,
+            (pedido_id,),
+        ).fetchone()
+    email = row["email"] if row and row["email"] else ""
+    phone = row["telefone"] if row and row["telefone"] else ""
+
+    smtp_host = os.environ.get("SMTP_HOST")
+    smtp_from = os.environ.get("SMTP_FROM")
+    smtp_user = os.environ.get("SMTP_USER")
+    smtp_password = os.environ.get("SMTP_PASSWORD")
+    smtp_port = int(os.environ.get("SMTP_PORT", "587"))
+
+    success = 0
+    error = ""
+    if email and smtp_host and smtp_from:
+        try:
+            email_message = EmailMessage()
+            email_message["Subject"] = assunto
+            email_message["From"] = smtp_from
+            email_message["To"] = email
+            email_message.set_content(mensagem)
+            with smtplib.SMTP(smtp_host, smtp_port, timeout=15) as server:
+                if os.environ.get("SMTP_STARTTLS", "1") == "1":
+                    server.starttls()
+                if smtp_user:
+                    server.login(smtp_user, smtp_password or "")
+                server.send_message(email_message)
+            success = 1
+        except Exception as notification_error:
+            error = str(notification_error)
+
+    if not smtp_host or not smtp_from:
+        error = "SMTP não configurado"
+    with get_connection() as connection:
+        connection.execute(
+            """
+            INSERT INTO notificacoes
+                (pedido_id, canal, destino, assunto, mensagem, sucesso, erro)
+            VALUES (?, 'email', ?, ?, ?, ?, ?)
+            """,
+            (pedido_id, email or "(sem e-mail)", assunto, mensagem, success, error),
+        )
+    return bool(success)
+
+
+def list_notifications(limit=100):
+    with get_connection() as connection:
+        return [
+            dict(row)
+            for row in connection.execute(
+                """
+                SELECT id, pedido_id, canal, destino, assunto, mensagem,
+                       sucesso, erro, criado_em
+                FROM notificacoes
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        ]
 
 
 def update_order_status(pedido_id, novo_status):
@@ -708,9 +1180,29 @@ def update_order_status(pedido_id, novo_status):
         connection.execute(
             "UPDATE pedidos SET status = ? WHERE id = ?", (novo_status, pedido_id)
         )
+    status_messages = {
+        "separando": "Seu pedido está sendo separado.",
+        "pronto": "Seu pedido está pronto para envio.",
+        "enviado": "Seu pedido foi enviado.",
+        "cancelado": "Seu pedido foi cancelado.",
+    }
+    send_order_notification(
+        pedido_id,
+        f"Pedido #{pedido_id}: {ORDER_STATUSES[novo_status]}",
+        status_messages.get(novo_status, "O status do seu pedido foi atualizado."),
+    )
 
 
-def add_finance_entry(tipo, categoria, descricao, valor, data, pedido_id=None):
+def add_finance_entry(
+    tipo,
+    categoria,
+    descricao,
+    valor,
+    data,
+    pedido_id=None,
+    forma_pagamento="Não informado",
+    parcelas=1,
+):
     if tipo not in ("entrada", "saida"):
         raise ValueError("Tipo de lançamento financeiro inválido.")
     if not descricao.strip() or not categoria.strip():
@@ -725,10 +1217,20 @@ def add_finance_entry(tipo, categoria, descricao, valor, data, pedido_id=None):
         connection.execute(
             """
             INSERT INTO financeiro
-                (tipo, categoria, descricao, valor, data, pedido_id)
-            VALUES (?, ?, ?, ?, ?, ?)
+                (tipo, categoria, descricao, valor, data, pedido_id,
+                 forma_pagamento, parcelas)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (tipo, categoria.strip(), descricao.strip(), valor, data, pedido_id),
+            (
+                tipo,
+                categoria.strip(),
+                descricao.strip(),
+                valor,
+                data,
+                pedido_id,
+                forma_pagamento,
+                int(parcelas),
+            ),
         )
 
 
@@ -748,7 +1250,7 @@ def list_finance_entries(start_date=None, end_date=None):
             for row in connection.execute(
                 f"""
                 SELECT f.id, f.tipo, f.categoria, f.descricao, f.valor,
-                       f.data, f.pedido_id
+                       f.data, f.pedido_id, f.forma_pagamento, f.parcelas
                 FROM financeiro AS f
                 {where_clause}
                 ORDER BY f.data DESC, f.id DESC

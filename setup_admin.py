@@ -19,7 +19,10 @@ def main():
             print("A senha existente foi mantida.")
             return
 
-    password = getpass.getpass("Crie uma senha administrativa (mínimo 12 caracteres): ")
+    password = getpass.getpass(
+        "Crie uma senha administrativa (mínimo 12 caracteres; "
+        "espaços e caracteres especiais são permitidos): "
+    )
     if len(password) < 12:
         print("A senha precisa ter pelo menos 12 caracteres.", file=sys.stderr)
         raise SystemExit(1)

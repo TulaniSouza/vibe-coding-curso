@@ -1,7 +1,8 @@
-from datetime import date
+from datetime import date, timedelta
 
 import pandas as pd
 import streamlit as st
+from streamlit_autorefresh import st_autorefresh
 
 from admin_auth import logout_admin, require_admin
 from catalog_view import render_catalog
@@ -25,6 +26,9 @@ from database import (
     restore_sabao,
     update_order_status,
     update_sabao,
+    update_order_payment,
+    list_customers,
+    list_notifications,
 )
 from photo_storage import (
     MAX_PHOTOS_PER_PRODUCT,
@@ -58,12 +62,44 @@ if not st.session_state.get("admin_database_initialized"):
     st.session_state.admin_database_initialized = True
 st.title("Painel da Saboaria")
 st.caption("Área privada de gestão • Produtos, estoque, pedidos e financeiro")
+
+st_autorefresh(interval=30_000, key="admin_auto_refresh")
+pedidos_notificacao = list_orders()
+novos_pedidos = [
+    pedido for pedido in pedidos_notificacao if pedido["status"] == "novo"
+]
+ids_novos = {pedido["id"] for pedido in novos_pedidos}
+ids_vistos = st.session_state.setdefault("admin_pedidos_vistos", set(ids_novos))
+pedidos_recebidos = ids_novos - ids_vistos
+if pedidos_recebidos:
+    st.toast(
+        f'{len(pedidos_recebidos)} novo(s) pedido(s) recebido(s)',
+        icon="🔔",
+    )
+    st.success(
+        f'{len(pedidos_recebidos)} novo pedido foi recebido: '
+        + ", ".join(f"#{pedido_id}" for pedido_id in sorted(pedidos_recebidos))
+    )
+st.session_state.admin_pedidos_vistos = ids_novos
+
+if novos_pedidos:
+    st.info(
+        f"{len(novos_pedidos)} pedido(s) aguardando separação."
+    )
 if st.button("Sair da área administrativa"):
     logout_admin()
     st.rerun()
 
-visao_tab, vitrine_tab, produtos_tab, estoque_tab, pedidos_tab, financeiro_tab = st.tabs(
-    ["Visão geral", "Ver vitrine", "Produtos", "Estoque", "Pedidos", "Financeiro"]
+visao_tab, vitrine_tab, produtos_tab, estoque_tab, clientes_tab, pedidos_tab, financeiro_tab = st.tabs(
+    [
+        "Visão geral",
+        "Ver vitrine",
+        "Produtos",
+        "Estoque",
+        "Clientes",
+        "Pedidos",
+        "Financeiro",
+    ]
 )
 
 with visao_tab:
@@ -124,7 +160,11 @@ with produtos_tab:
         novo_nome = st.text_input("Nome do sabonete")
         novo_botanico = st.text_input("Ingredientes ou ativo botânico")
         nova_descricao = st.text_area("Descrição para o catálogo público")
-        nova_coluna_preco, nova_coluna_estoque = st.columns(2)
+        nova_categoria = st.selectbox(
+            "Categoria",
+            options=["Sabonete", "Kit", "Muda de planta"],
+        )
+        nova_coluna_preco, nova_coluna_estoque, nova_coluna_peso = st.columns(3)
         with nova_coluna_preco:
             novo_preco = st.number_input(
                 "Preço (R$)", min_value=0.01, step=1.0, value=18.0
@@ -132,6 +172,14 @@ with produtos_tab:
         with nova_coluna_estoque:
             novo_estoque = st.number_input(
                 "Estoque inicial", min_value=0, step=1, value=0
+            )
+        with nova_coluna_peso:
+            novo_peso = st.number_input(
+                "Peso do sabonete (gramas)",
+                min_value=0,
+                max_value=100_000,
+                step=1,
+                value=100,
             )
         novas_fotos = st.file_uploader(
             "Fotos do produto (até 5; JPEG, PNG ou WEBP; máx. 5 MB cada)",
@@ -165,6 +213,8 @@ with produtos_tab:
                         novo_preco,
                         int(novo_estoque),
                         fotos_salvas,
+                        categoria=nova_categoria,
+                        peso_gramas=int(novo_peso),
                     )
                 except Exception:
                     delete_photos(fotos_salvas)
@@ -211,6 +261,29 @@ with produtos_tab:
                     step=1.0,
                     value=float(produto["preco"]),
                 )
+                edit_categoria = st.selectbox(
+                    "Categoria",
+                    options=["Sabonete", "Kit", "Muda de planta"],
+                    index=["Sabonete", "Kit", "Muda de planta"].index(
+                        produto["categoria"]
+                        if produto["categoria"] in ("Sabonete", "Kit", "Muda de planta")
+                        else "Sabonete"
+                    ),
+                )
+                edit_peso = st.number_input(
+                    "Peso do sabonete (gramas)",
+                    min_value=0,
+                    max_value=100_000,
+                    value=int(produto["peso_gramas"]),
+                    step=1,
+                )
+                edit_estoque = st.number_input(
+                    "Quantidade em estoque",
+                    min_value=0,
+                    max_value=1_000_000,
+                    value=int(produto["estoque"]),
+                    step=1,
+                )
                 edit_fotos = st.file_uploader(
                     "Para substituir as fotos, envie novas imagens (opcional)",
                     type=["jpg", "jpeg", "png", "webp"],
@@ -247,12 +320,22 @@ with produtos_tab:
                                 edit_descricao.strip(),
                                 edit_preco,
                                 fotos_salvas,
+                                edit_categoria,
+                                int(edit_peso),
                             )
                         except Exception:
                             if fotos_salvas:
                                 delete_photos(fotos_salvas)
                             raise
                         publish_catalog()
+                        diferenca_estoque = int(edit_estoque) - int(produto["estoque"])
+                        if diferenca_estoque:
+                            adjust_stock(
+                                produto_id,
+                                diferenca_estoque,
+                                "Correção pela edição do produto",
+                            )
+                            publish_catalog()
                         for caminho in fotos_antigas:
                             get_photo_path(caminho).unlink(missing_ok=True)
                         st.success("Alterações salvas.")
@@ -343,11 +426,64 @@ with estoque_tab:
         hide_index=True,
     )
 
+with clientes_tab:
+    st.subheader("Clientes cadastrados")
+    clientes = list_customers()
+    if not clientes:
+        st.info("Nenhum cliente criou conta na vitrine.")
+    else:
+        st.dataframe(
+            [
+                {
+                    "ID": cliente["id"],
+                    "Nome": cliente["nome"],
+                    "E-mail": cliente["email"],
+                    "Telefone": cliente["telefone"],
+                    "CEP": cliente["cep"],
+                    "Endereço": cliente["endereco"],
+                    "Ponto de referência": cliente["ponto_referencia"],
+                    "Pedidos": cliente["quantidade_pedidos"],
+                    "Total comprado": format_money(cliente["total_pedidos"]),
+                    "Cadastro": cliente["criado_em"],
+                }
+                for cliente in clientes
+            ],
+            width="stretch",
+            hide_index=True,
+        )
+
+    st.divider()
+    st.subheader("Notificações")
+    st.caption(
+        "E-mail é enviado apenas quando SMTP_HOST e SMTP_FROM estão configurados "
+        "no servidor."
+    )
+    notificacoes = list_notifications()
+    if not notificacoes:
+        st.info("Ainda não há tentativas de notificação.")
+    else:
+        st.dataframe(
+            [
+                {
+                    "Pedido": f'#{item["pedido_id"]}',
+                    "Canal": item["canal"],
+                    "Destino": item["destino"],
+                    "Assunto": item["assunto"],
+                    "Status": "Enviado" if item["sucesso"] else "Não enviado",
+                    "Erro": item["erro"] or "—",
+                    "Data": item["criado_em"],
+                }
+                for item in notificacoes
+            ],
+            width="stretch",
+            hide_index=True,
+        )
+
 with pedidos_tab:
     st.subheader("Registrar pedido")
     st.caption(
-        "Pedidos são lançados manualmente por você. A vitrine ainda não tem "
-        "carrinho/formulário de compra nem envia notificações automáticas."
+        "Pedidos desta tela são lançados manualmente. Compras feitas pelos "
+        "clientes na vitrine também aparecem aqui."
     )
     produtos_com_estoque = [
         produto for produto in list_saboes(include_stock=True) if produto["estoque"] > 0
@@ -367,6 +503,26 @@ with pedidos_tab:
     with st.form("novo_pedido"):
         cliente = st.text_input("Nome do cliente")
         contato = st.text_input("Contato para combinar a entrega")
+        endereco = st.text_input("Endereço de entrega")
+        cep = st.text_input("CEP")
+        ponto_referencia = st.text_input("Ponto de referência")
+        forma_pagamento_manual = st.selectbox(
+            "Forma de pagamento",
+            options=["A confirmar", "PIX", "Dinheiro", "Cartão"],
+        )
+        pagamento_status_manual = st.selectbox(
+            "Status do pagamento",
+            options=["Pendente", "Pago", "Cancelado"],
+            key="status_pagamento_manual",
+        )
+        parcelas_manual = st.number_input(
+            "Parcelas",
+            min_value=1,
+            max_value=24,
+            value=1,
+            step=1,
+            key="parcelas_manual",
+        )
         observacao = st.text_area("Observações para separação")
         quantidades = {}
         for produto_id in selecionados:
@@ -388,7 +544,18 @@ with pedidos_tab:
             for produto_id, quantidade in quantidades.items()
         ]
         try:
-            pedido_id = create_order(cliente, contato, observacao, itens)
+            pedido_id = create_order(
+                cliente,
+                contato,
+                observacao,
+                itens,
+                endereco=endereco,
+                ponto_referencia=ponto_referencia,
+                cep=cep,
+                forma_pagamento=forma_pagamento_manual,
+                pagamento_status=pagamento_status_manual,
+                parcelas=int(parcelas_manual),
+            )
         except ValueError as error:
             st.error(str(error))
         else:
@@ -424,6 +591,64 @@ with pedidos_tab:
             f'{format_money(pedido["total"])}'
         ):
             st.write(f'**Contato:** {pedido["contato"] or "Não informado"}')
+            st.write(f'**Endereço:** {pedido["endereco"] or "Não informado"}')
+            st.write(f'**CEP:** {pedido["cep"] or "Não informado"}')
+            st.write(
+                f'**Pagamento:** '
+                f'{pedido["forma_pagamento"] or "A confirmar"}'
+            )
+            st.write(
+                f'**Status do pagamento:** '
+                f'{pedido["pagamento_status"]}'
+            )
+            st.write(f'**Parcelas:** {pedido["parcelas"]}')
+            with st.form(f'pagamento_pedido_{pedido["id"]}'):
+                pagamento_forma = st.selectbox(
+                    "Forma confirmada",
+                    options=["A confirmar", "PIX", "Dinheiro", "Cartão"],
+                    index=["A confirmar", "PIX", "Dinheiro", "Cartão"].index(
+                        pedido["forma_pagamento"]
+                        if pedido["forma_pagamento"] in ("A confirmar", "PIX", "Dinheiro", "Cartão")
+                        else "A confirmar"
+                    ),
+                    key=f'forma_confirmada_{pedido["id"]}',
+                )
+                pagamento_estado = st.selectbox(
+                    "Situação",
+                    options=["Pendente", "Pago", "Cancelado"],
+                    index=["Pendente", "Pago", "Cancelado"].index(
+                        pedido["pagamento_status"]
+                    ),
+                    key=f'situacao_pagamento_{pedido["id"]}',
+                )
+                pagamento_parcelas = st.number_input(
+                    "Quantidade de parcelas",
+                    min_value=1,
+                    max_value=24,
+                    value=int(pedido["parcelas"]),
+                    step=1,
+                    key=f'parcelas_pedido_{pedido["id"]}',
+                )
+                salvar_pagamento = st.form_submit_button(
+                    "Salvar dados do pagamento"
+                )
+            if salvar_pagamento:
+                try:
+                    update_order_payment(
+                        pedido["id"],
+                        pagamento_forma,
+                        pagamento_estado,
+                        int(pagamento_parcelas),
+                    )
+                except ValueError as error:
+                    st.error(str(error))
+                else:
+                    st.success("Dados do pagamento atualizados.")
+                    st.rerun()
+            st.write(
+                f'**Ponto de referência:** '
+                f'{pedido["ponto_referencia"] or "Não informado"}'
+            )
             st.write(f'**Registrado:** {pedido["criado_em"]}')
             for item in pedido["itens"]:
                 st.write(
@@ -453,6 +678,11 @@ with pedidos_tab:
                         st.error(str(error))
                     else:
                         st.success("Etapa do pedido atualizada.")
+                        st.toast(
+                            f'Pedido #{pedido["id"]}: '
+                            f'{ORDER_STATUSES[novo_status]}',
+                            icon="✅",
+                        )
                         st.rerun()
 
 with financeiro_tab:
@@ -461,6 +691,80 @@ with financeiro_tab:
         "Lance a entrada quando o pagamento for recebido e confirmado."
     )
     hoje = date.today()
+    st.subheader("Consultar por período")
+    periodo_tipo = st.segmented_control(
+        "Período",
+        options=["Dia", "Semana", "Mês", "Ano"],
+        default="Mês",
+        key="periodo_financeiro",
+    )
+    data_periodo = st.date_input(
+        "Data de referência",
+        value=hoje,
+        key="data_periodo_financeiro",
+    )
+    if periodo_tipo == "Dia":
+        inicio_periodo = data_periodo
+        fim_periodo = data_periodo + timedelta(days=1)
+        titulo_periodo = data_periodo.strftime("%d/%m/%Y")
+    elif periodo_tipo == "Semana":
+        inicio_periodo = data_periodo - timedelta(days=data_periodo.weekday())
+        fim_periodo = inicio_periodo + timedelta(days=7)
+        titulo_periodo = (
+            f"{inicio_periodo.strftime('%d/%m/%Y')} a "
+            f"{(fim_periodo - timedelta(days=1)).strftime('%d/%m/%Y')}"
+        )
+    elif periodo_tipo == "Mês":
+        inicio_periodo = data_periodo.replace(day=1)
+        if inicio_periodo.month == 12:
+            fim_periodo = inicio_periodo.replace(year=inicio_periodo.year + 1, month=1)
+        else:
+            fim_periodo = inicio_periodo.replace(month=inicio_periodo.month + 1)
+        titulo_periodo = data_periodo.strftime("%m/%Y")
+    else:
+        inicio_periodo = date(data_periodo.year, 1, 1)
+        fim_periodo = date(data_periodo.year + 1, 1, 1)
+        titulo_periodo = str(data_periodo.year)
+
+    resumo_periodo = get_finance_summary(
+        inicio_periodo.isoformat(), fim_periodo.isoformat()
+    )
+    periodo_entrada, periodo_saida, periodo_resultado = st.columns(3)
+    periodo_entrada.metric(
+        f"Entradas • {titulo_periodo}",
+        format_money(resumo_periodo["entradas"]),
+    )
+    periodo_saida.metric(
+        f"Saídas • {titulo_periodo}",
+        format_money(resumo_periodo["saidas"]),
+    )
+    periodo_resultado.metric(
+        f"Resultado • {titulo_periodo}",
+        format_money(resumo_periodo["saldo"]),
+    )
+
+    lancamentos_periodo = list_finance_entries(
+        inicio_periodo.isoformat(), fim_periodo.isoformat()
+    )
+    if lancamentos_periodo:
+        st.dataframe(
+            [
+                {
+                    "ID": item["id"],
+                    "Data": item["data"],
+                    "Tipo": "Entrada" if item["tipo"] == "entrada" else "Saída",
+                    "Categoria": item["categoria"],
+                    "Descrição": item["descricao"],
+                    "Valor": format_money(item["valor"]),
+                }
+                for item in lancamentos_periodo
+            ],
+            width="stretch",
+            hide_index=True,
+        )
+    else:
+        st.info("Não há lançamentos financeiros neste período.")
+
     anos_disponiveis = sorted(
         set(list_finance_years() + [hoje.year]), reverse=True
     )
@@ -579,6 +883,19 @@ with financeiro_tab:
                 else f'Pedido #{item} — {pedidos_por_id[item]["cliente"]}'
             ),
         )
+        forma_pagamento_lancamento = st.selectbox(
+            "Forma de pagamento",
+            options=["Não informado", "PIX", "Dinheiro", "Cartão"],
+            disabled=tipo != "entrada",
+        )
+        parcelas_lancamento = st.number_input(
+            "Parcelas",
+            min_value=1,
+            max_value=24,
+            value=1,
+            step=1,
+            disabled=tipo != "entrada",
+        )
         registrar_lancamento = st.form_submit_button("Registrar lançamento")
     if registrar_lancamento:
         try:
@@ -589,6 +906,8 @@ with financeiro_tab:
                 valor,
                 data_lancamento.isoformat(),
                 pedido_id,
+                forma_pagamento_lancamento,
+                int(parcelas_lancamento),
             )
         except ValueError as error:
             st.error(str(error))
@@ -633,6 +952,8 @@ with financeiro_tab:
                 "Descrição": item["descricao"],
                 "Valor": format_money(item["valor"]),
                 "Pedido": f'#{item["pedido_id"]}' if item["pedido_id"] else "—",
+                "Pagamento": item["forma_pagamento"],
+                "Parcelas": item["parcelas"],
             }
             for item in lancamentos
         ],
