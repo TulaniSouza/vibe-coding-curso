@@ -3,5 +3,7 @@ __pycache__/
 .venv/
 venv/
 data/
+data/private/
+data/public/
 .streamlit/admin_credentials.json
 .streamlit/secrets.toml

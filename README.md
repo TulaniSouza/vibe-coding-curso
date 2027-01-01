@@ -10,11 +10,36 @@ computadores, tablets e celulares.
 Requer Python 3.9 ou mais recente.
 
 ```bash
-python -m venv .venv
+python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
 python setup_admin.py
 ```
+
+Se `python3` não estiver disponível no Bash/WSL, use `python -m venv .venv`
+somente depois de confirmar `python --version`. No Ubuntu/Debian, instale o
+Python sem alterar o repositório com:
+
+```bash
+sudo apt update
+sudo apt install python3 python3-venv python3-pip
+```
+
+No Windows PowerShell ou CMD:
+
+```powershell
+python -m venv .venv
+.venv\Scripts\activate
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+python setup_admin.py
+```
+
+Se `python` também não existir no Windows, instale o Python 3 pelo Microsoft
+Store ou pelo instalador oficial de python.org, marcando **Add Python to PATH**,
+abra um novo terminal e repita os comandos. Não force uma versão global do
+Python nem altere arquivos do projeto para contornar uma instalação ausente.
 
 O último comando pede uma senha administrativa e grava somente um hash com salt
 em `.streamlit/admin_credentials.json`. A senha em texto não é gravada. No
@@ -30,6 +55,48 @@ as variáveis de ambiente `SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM`,
 aceita `1` por padrão. As tentativas ficam registradas na aba **Clientes** do
 painel administrativo. SMS/WhatsApp automático exige credenciais de um provedor
 de mensagens e não é feito pelo sistema sem essa integração.
+
+### Automação de WhatsApp/SMS/e-mail com n8n
+
+A integração usa webhooks HTTPS e não envia diretamente para provedores de
+mensagem. Ela está desativada por padrão; configure no ambiente ou em
+`.streamlit/secrets.toml`:
+
+```toml
+N8N_ENABLED = "1"
+N8N_WEBHOOK_BASE_URL = "https://saboariamariacheirosa.app.n8n.cloud/"
+N8N_WEBHOOK_URL = "" # opcional; substitui a URL calculada
+N8N_PEDIDO_CONFIRMADO_PATH = "webhook/pedido_confirmado"
+N8N_SEPARACAO_PATH = "webhook/separacao"
+N8N_PRONTA_ENTREGA_PATH = "webhook/pronta_entrega"
+N8N_SAIU_PARA_ENTREGA_PATH = "webhook/saiu_para_entrega"
+N8N_CANCELADO_PATH = "webhook/cancelado"
+N8N_AUTH_HEADER = "Authorization"
+N8N_AUTH_TOKEN = "substitua-pelo-token"
+N8N_TIMEOUT_SECONDS = "10"
+N8N_RETRY_COUNT = "2"
+```
+
+As mesmas chaves podem ser exportadas como variáveis de ambiente. O webhook
+recebe JSON mínimo com `evento`, `pedido` (id/status/total), `cliente`
+(nome/telefone/e-mail) e itens resumidos. O n8n deve validar o token, confirmar
+o contrato e escolher WhatsApp/SMS/e-mail sem alterar ou publicar dados privados
+no catálogo público.
+
+Eventos disparados: `pedido_confirmado`, `pronta_entrega`,
+`saiu_para_entrega` e `cancelado`. Cada tentativa fica em
+`notificacoes_log` no SQLite privado. Falhas não interrompem a atualização do
+pedido; o painel administrativo permite reenvio manual.
+
+O pedido administrativo aceita uma forma obrigatória e uma segunda forma
+opcional. Quando houver duas formas, os dois valores precisam somar o total do
+pedido. A seleção de Cartão de Crédito exige de 1 a 12 parcelas e informa o
+valor aproximado de cada parcela no painel.
+
+Os status operacionais são `separacao`, `pronta_entrega` e
+`saiu_para_entrega`. Cada mudança correspondente é salva no SQLite antes do
+disparo n8n e o webhook pode ser configurado também por
+`N8N_SEPARACAO_PATH`.
 
 ## Iniciar os aplicativos
 
@@ -135,3 +202,36 @@ visual fixa.
 ```bash
 python -m unittest discover -s tests
 ```
+
+## Publicar a branch atual
+
+Após executar os testes e revisar o diff:
+
+```bash
+git switch main
+git pull --ff-only origin main
+git merge --no-ff codespace-scaling-space-adventure-67rrp6vrwjv3r49x
+git push origin main
+```
+
+Alternativamente, pela interface do GitHub, abra um Pull Request da branch
+`codespace-scaling-space-adventure-67rrp6vrwjv3r49x` para `main`, aguarde os
+testes/checagens e faça o merge somente após aprovação. Não faça merge direto
+com testes falhando.
+
+## Checklist antes de vender
+
+- [ ] `.venv` existe apenas localmente e não está versionado.
+- [ ] `data/private/`, `data/public/` e `.streamlit/admin_credentials.json`
+      estão protegidos pelo `.gitignore`; nenhum dado privado está no Git.
+- [ ] Senha administrativa foi criada com pelo menos 12 caracteres e o painel
+      8502 continua privado.
+- [ ] Backup testado de `data/private/admin.db`, fotos públicas e credenciais.
+- [ ] Cliente pode ver estoque de catálogo, mas não pedidos, dados financeiros
+      ou dados privados de outros clientes.
+- [ ] Cadastro exige consentimento LGPD e e-mail/telefone duplicados são rejeitados.
+- [ ] Webhook n8n usa HTTPS, token secreto e timeout/retries configurados.
+- [ ] Eventos foram testados no n8n sem dados reais; falhas aparecem no painel
+      e o reenvio manual foi validado.
+- [ ] Os testes passam em ambiente limpo e a publicação pública aponta somente
+      para `app.py`, recursos públicos e `data/public/`.

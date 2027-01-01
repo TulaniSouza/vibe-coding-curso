@@ -29,6 +29,9 @@ from database import (
     update_order_payment,
     list_customers,
     list_notifications,
+    list_n8n_notifications,
+    resend_n8n_event,
+    get_customer_by_id,
 )
 from photo_storage import (
     MAX_PHOTOS_PER_PRODUCT,
@@ -451,6 +454,48 @@ with clientes_tab:
             width="stretch",
             hide_index=True,
         )
+    st.divider()
+    st.subheader("Notificações n8n")
+    st.caption(
+        "Falhas não cancelam pedidos. Use Reenviar após configurar ou corrigir o webhook."
+    )
+    n8n_logs = list_n8n_notifications()
+    if not n8n_logs:
+        st.info("Ainda não há tentativas de notificação pelo n8n.")
+    else:
+        st.dataframe(
+            [
+                {
+                    "ID": item["id"],
+                    "Pedido": f'#{item["pedido_id"]}',
+                    "Evento": item["evento"],
+                    "HTTP": item["status_http"] or "—",
+                    "Resumo": item["payload_resumo"],
+                    "Erro": item["erro"] or "—",
+                    "Data": item["timestamp"],
+                }
+                for item in n8n_logs
+            ],
+            width="stretch",
+            hide_index=True,
+        )
+        for item in n8n_logs:
+            if st.button(
+                f'Reenviar n8n #{item["pedido_id"]} · {item["evento"]}',
+                key=f'resend_n8n_{item["id"]}',
+            ):
+                try:
+                    result = resend_n8n_event(item["id"])
+                except ValueError as error:
+                    st.error(str(error))
+                else:
+                    if result["success"]:
+                        st.success("Notificação reenviada.")
+                    else:
+                        st.warning(
+                            f'Falha no reenvio: {result["error"] or "sem resposta"}'
+                        )
+                    st.rerun()
 
     st.divider()
     st.subheader("Notificações")
@@ -500,28 +545,53 @@ with pedidos_tab:
             f'{produtos_por_id[produto_id]["estoque"]} em estoque'
         ),
     )
+    clientes_cadastrados = list_customers()
+    cliente_opcoes = {None: "Novo/sem cadastro"}
+    cliente_opcoes.update(
+        {
+            cliente["id"]: f'{cliente["nome"]} · {cliente["telefone"]}'
+            for cliente in clientes_cadastrados
+        }
+    )
+    cliente_selecionado_id = st.selectbox(
+        "Vincular a cliente cadastrado",
+        options=list(cliente_opcoes),
+        format_func=lambda customer_id: cliente_opcoes[customer_id],
+    )
+    cliente_selecionado = (
+        get_customer_by_id(cliente_selecionado_id)
+        if cliente_selecionado_id is not None
+        else None
+    )
     with st.form("novo_pedido"):
-        cliente = st.text_input("Nome do cliente")
-        contato = st.text_input("Contato para combinar a entrega")
-        endereco = st.text_input("Endereço de entrega")
-        cep = st.text_input("CEP")
-        ponto_referencia = st.text_input("Ponto de referência")
-        forma_pagamento_manual = st.selectbox(
-            "Forma de pagamento",
-            options=["A confirmar", "PIX", "Dinheiro", "Cartão"],
+        cliente = st.text_input(
+            "Nome do cliente",
+            value=cliente_selecionado["nome"] if cliente_selecionado else "",
+        )
+        contato = st.text_input(
+            "Contato para combinar a entrega",
+            value=cliente_selecionado["telefone"] if cliente_selecionado else "",
+        )
+        endereco = st.text_input(
+            "Endereço de entrega",
+            value=cliente_selecionado["endereco"] if cliente_selecionado else "",
+        )
+        cep = st.text_input(
+            "CEP",
+            value=cliente_selecionado["cep"] if cliente_selecionado else "",
+        )
+        ponto_referencia = st.text_input(
+            "Ponto de referência",
+            value=(
+                cliente_selecionado["ponto_referencia"]
+                if cliente_selecionado
+                else ""
+            ),
         )
         pagamento_status_manual = st.selectbox(
             "Status do pagamento",
             options=["Pendente", "Pago", "Cancelado"],
             key="status_pagamento_manual",
-        )
-        parcelas_manual = st.number_input(
-            "Parcelas",
-            min_value=1,
-            max_value=24,
-            value=1,
-            step=1,
-            key="parcelas_manual",
         )
         observacao = st.text_area("Observações para separação")
         quantidades = {}
@@ -534,6 +604,71 @@ with pedidos_tab:
                 value=1,
                 step=1,
                 key=f'quantidade_pedido_{produto["id"]}',
+            )
+        total_pedido = sum(
+            float(produtos_por_id[produto_id]["preco"]) * int(quantidade)
+            for produto_id, quantidade in quantidades.items()
+        )
+        st.caption(f"Total do pedido: {format_money(total_pedido)}")
+        forma_pagamento_manual = st.selectbox(
+            "Forma de pagamento principal",
+            options=[
+                "PIX",
+                "Dinheiro",
+                "Cartão de Crédito",
+                "Cartão de Débito",
+                "Transferência",
+            ],
+            key="forma_pagamento_manual",
+        )
+        valor_pagamento_1 = st.number_input(
+            "Valor da forma principal",
+            min_value=0.01,
+            max_value=float(max(total_pedido, 0.01)),
+            value=float(total_pedido),
+            step=1.0,
+            format="%.2f",
+            key="valor_pagamento_manual_1",
+        )
+        forma_pagamento_2 = st.selectbox(
+            "Segunda forma de pagamento (opcional)",
+            options=[
+                "Nenhuma",
+                "PIX",
+                "Dinheiro",
+                "Cartão de Crédito",
+                "Cartão de Débito",
+                "Transferência",
+            ],
+            key="forma_pagamento_manual_2",
+        )
+        valor_pagamento_2 = None
+        parcelas_cartao = 1
+        if forma_pagamento_2 != "Nenhuma":
+            valor_pagamento_2 = st.number_input(
+                "Valor da segunda forma",
+                min_value=0.01,
+                max_value=float(max(total_pedido - float(valor_pagamento_1), 0.01)),
+                value=float(
+                    max(round(total_pedido - float(valor_pagamento_1), 2), 0.01)
+                ),
+                step=1.0,
+                format="%.2f",
+                key="valor_pagamento_manual_2",
+            )
+        if (
+            forma_pagamento_manual == "Cartão de Crédito"
+            or forma_pagamento_2 == "Cartão de Crédito"
+        ):
+            parcelas_cartao = st.selectbox(
+                "Parcelas no Cartão de Crédito",
+                options=list(range(1, 13)),
+                index=0,
+                format_func=lambda parcelas: (
+                    f"{parcelas}x de "
+                    f"{format_money((valor_pagamento_1 if forma_pagamento_manual == 'Cartão de Crédito' else valor_pagamento_2 or total_pedido) / parcelas)}"
+                ),
+                key="parcelas_cartao_manual",
             )
         registrar_pedido = st.form_submit_button(
             "Confirmar pedido e baixar estoque", disabled=not selecionados
@@ -554,7 +689,18 @@ with pedidos_tab:
                 cep=cep,
                 forma_pagamento=forma_pagamento_manual,
                 pagamento_status=pagamento_status_manual,
-                parcelas=int(parcelas_manual),
+                parcelas=1,
+                cliente_id=cliente_selecionado_id,
+                forma_pagamento_2=(
+                    "" if forma_pagamento_2 == "Nenhuma" else forma_pagamento_2
+                ),
+                valor_pagamento_1=float(valor_pagamento_1),
+                valor_pagamento_2=(
+                    float(valor_pagamento_2)
+                    if valor_pagamento_2 is not None
+                    else None
+                ),
+                parcelas_cartao=int(parcelas_cartao),
             )
         except ValueError as error:
             st.error(str(error))
@@ -597,6 +743,20 @@ with pedidos_tab:
                 f'**Pagamento:** '
                 f'{pedido["forma_pagamento"] or "A confirmar"}'
             )
+            if pedido["forma_pagamento_2"]:
+                st.write(
+                    f'**Pagamento 2:** {pedido["forma_pagamento_2"]} '
+                    f'— {format_money(pedido["valor_pagamento_2"] or 0)}'
+                )
+                st.write(
+                    f'**Pagamento 1:** '
+                    f'{format_money(pedido["valor_pagamento_1"] or pedido["total"])}'
+                )
+            if pedido["parcelas_cartao"] > 1:
+                st.write(
+                    f'**Cartão de crédito:** '
+                    f'{pedido["parcelas_cartao"]}x'
+                )
             st.write(
                 f'**Status do pagamento:** '
                 f'{pedido["pagamento_status"]}'
@@ -605,11 +765,32 @@ with pedidos_tab:
             with st.form(f'pagamento_pedido_{pedido["id"]}'):
                 pagamento_forma = st.selectbox(
                     "Forma confirmada",
-                    options=["A confirmar", "PIX", "Dinheiro", "Cartão"],
-                    index=["A confirmar", "PIX", "Dinheiro", "Cartão"].index(
+                    options=[
+                        "PIX",
+                        "Dinheiro",
+                        "Cartão de Crédito",
+                        "Cartão de Débito",
+                        "Transferência",
+                        "Cartão",
+                    ],
+                    index=[
+                        "PIX",
+                        "Dinheiro",
+                        "Cartão de Crédito",
+                        "Cartão de Débito",
+                        "Transferência",
+                        "Cartão",
+                    ].index(
                         pedido["forma_pagamento"]
-                        if pedido["forma_pagamento"] in ("A confirmar", "PIX", "Dinheiro", "Cartão")
-                        else "A confirmar"
+                        if pedido["forma_pagamento"] in (
+                            "PIX",
+                            "Dinheiro",
+                            "Cartão de Crédito",
+                            "Cartão de Débito",
+                            "Transferência",
+                            "Cartão",
+                        )
+                        else "PIX"
                     ),
                     key=f'forma_confirmada_{pedido["id"]}',
                 )
@@ -639,6 +820,10 @@ with pedidos_tab:
                         pagamento_forma,
                         pagamento_estado,
                         int(pagamento_parcelas),
+                        forma_pagamento_2=pedido["forma_pagamento_2"],
+                        valor_pagamento_1=pedido["valor_pagamento_1"],
+                        valor_pagamento_2=pedido["valor_pagamento_2"],
+                        parcelas_cartao=int(pedido["parcelas_cartao"]),
                     )
                 except ValueError as error:
                     st.error(str(error))

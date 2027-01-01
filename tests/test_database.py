@@ -150,6 +150,7 @@ class DatabaseTests(unittest.TestCase):
             "(11) 99999-0000",
             "",
             [(product_id, 1)],
+            forma_pagamento="PIX",
         )
         tracked = database.get_order_tracking(order_id, "+55 (11) 99999-0000")
         self.assertEqual(tracked["id"], order_id)
@@ -180,6 +181,157 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(customer_orders[0]["forma_pagamento"], "PIX")
         self.assertEqual(customer_orders[0]["pagamento_status"], "Pago")
 
+    def test_customer_rejects_duplicate_phone_and_requires_consent(self):
+        database.register_customer(
+            "Maria",
+            "maria@example.com",
+            "(11) 98888-7777",
+            "Rua A, 1",
+            "01001000",
+            "",
+            "senha forte",
+        )
+        with self.assertRaisesRegex(ValueError, "e-mail ou telefone"):
+            database.register_customer(
+                "Outra Maria",
+                "outra@example.com",
+                "+55 (11) 98888-7777",
+                "Rua B, 2",
+                "01001000",
+                "",
+                "senha forte",
+            )
+        with self.assertRaisesRegex(ValueError, "[Cc]onsentimento"):
+            database.register_customer(
+                "Sem consentimento",
+                "sem@example.com",
+                "11977776666",
+                "Rua C, 3",
+                "01001000",
+                "",
+                "senha forte",
+                consentimento_lgpd=False,
+            )
+
+    def test_order_requires_payment_and_rejects_wrong_mixed_total(self):
+        product_id = self.add_product(stock=3)
+        with self.assertRaisesRegex(ValueError, "forma de pagamento"):
+            database.create_order(
+                "Sem pagamento",
+                "11999990000",
+                "",
+                [(product_id, 1)],
+                forma_pagamento=None,
+            )
+        with self.assertRaisesRegex(ValueError, "soma dos pagamentos"):
+            database.create_order(
+                "Pagamento errado",
+                "11999990000",
+                "",
+                [(product_id, 1)],
+                forma_pagamento="PIX",
+                forma_pagamento_2="Dinheiro",
+                valor_pagamento_1=10,
+                valor_pagamento_2=5,
+            )
+
+    def test_order_accepts_two_payments_credit_installments(self):
+        product_id = self.add_product(stock=3)
+        order_id = database.create_order(
+            "Pagamento misto",
+            "11999990000",
+            "",
+            [(product_id, 1)],
+            forma_pagamento="PIX",
+            forma_pagamento_2="Cartão de Crédito",
+            valor_pagamento_1=8,
+            valor_pagamento_2=10,
+            parcelas_cartao=6,
+        )
+        order = database.list_orders()[0]
+        self.assertEqual(order["id"], order_id)
+        self.assertEqual(order["forma_pagamento"], "PIX")
+        self.assertEqual(order["forma_pagamento_2"], "Cartão de Crédito")
+        self.assertEqual(order["valor_pagamento_1"], 8)
+        self.assertEqual(order["valor_pagamento_2"], 10)
+        self.assertEqual(order["parcelas_cartao"], 6)
+
+    def test_initialization_migrates_missing_payment_columns(self):
+        old_db_path = self.data_directory / "private" / "legacy-admin.db"
+        old_db_path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(old_db_path)) as connection:
+            connection.execute(
+                """
+                CREATE TABLE pedidos (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    cliente TEXT NOT NULL,
+                    contato TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL,
+                    total REAL NOT NULL,
+                    observacao TEXT NOT NULL DEFAULT '',
+                    criado_em TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    endereco TEXT NOT NULL DEFAULT '',
+                    ponto_referencia TEXT NOT NULL DEFAULT '',
+                    cep TEXT NOT NULL DEFAULT '',
+                    forma_pagamento TEXT NOT NULL DEFAULT 'A confirmar',
+                    pagamento_status TEXT NOT NULL DEFAULT 'Pendente',
+                    parcelas INTEGER NOT NULL DEFAULT 1
+                )
+                """
+            )
+            connection.commit()
+
+        with patch.object(database, "DB_PATH", old_db_path):
+            database.initialize_db()
+            with closing(sqlite3.connect(old_db_path)) as connection:
+                columns = {
+                    row[1]
+                    for row in connection.execute(
+                        "PRAGMA table_info(pedidos)"
+                    ).fetchall()
+                }
+
+        self.assertIn("forma_pagamento_2", columns)
+        self.assertIn("valor_pagamento_1", columns)
+        self.assertIn("valor_pagamento_2", columns)
+        self.assertIn("parcelas_cartao", columns)
+
+    def test_n8n_event_is_logged_and_status_update_does_not_fail(self):
+        product_id = self.add_product(stock=2)
+        customer_id = database.register_customer(
+            "Ana",
+            "ana@example.com",
+            "11966665555",
+            "Rua D, 4",
+            "01001000",
+            "",
+            "senha forte",
+            observacoes="Preferir a tarde",
+        )
+        with patch.object(
+            database,
+            "send_n8n_event",
+            return_value={"success": True, "status_http": 202, "error": ""},
+        ):
+            order_id = database.create_order(
+                "Ana",
+                "11966665555",
+                "",
+                [(product_id, 1)],
+                cliente_id=customer_id,
+                forma_pagamento="PIX",
+            )
+            database.update_order_status(order_id, "separacao")
+            database.update_order_status(order_id, "pronta_entrega")
+            database.update_order_status(order_id, "saiu_para_entrega")
+        logs = database.list_n8n_notifications()
+        events = {log["evento"] for log in logs}
+        self.assertIn("pedido_confirmado", events)
+        self.assertIn("separacao", events)
+        self.assertIn("pronta_entrega", events)
+        self.assertIn("saiu_para_entrega", events)
+        self.assertTrue(all(log["status_http"] == 202 for log in logs))
+
     def test_customer_list_and_notification_attempt_are_available(self):
         customer_id = database.register_customer(
             "Joana",
@@ -199,6 +351,7 @@ class DatabaseTests(unittest.TestCase):
             "",
             [(product_id, 1)],
             cliente_id=customer_id,
+            forma_pagamento="PIX",
         )
         customers = database.list_customers()
         self.assertEqual(customers[0]["id"], customer_id)
@@ -279,6 +432,7 @@ class DatabaseTests(unittest.TestCase):
             endereco="Rua das Flores, 123",
             ponto_referencia="Ao lado da praça",
             cep="12345-678",
+            forma_pagamento="PIX",
         )
         self.assertEqual(
             database.list_saboes(include_stock=True)[0]["estoque"], 3

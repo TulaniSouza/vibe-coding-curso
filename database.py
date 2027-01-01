@@ -5,6 +5,7 @@ import shutil
 import secrets
 import sqlite3
 import smtplib
+import json
 from email.message import EmailMessage
 from contextlib import contextmanager
 from datetime import date
@@ -13,6 +14,7 @@ from uuid import uuid4
 
 from catalog_db import PUBLIC_DB_PATH, PUBLIC_DIR
 from photo_storage import IMAGE_DIR
+from notifications import send_n8n_event
 
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
@@ -23,17 +25,31 @@ LEGACY_DB_PATH = DATA_DIR / "saboaria.db"
 ORDER_STATUSES = {
     "novo": "Novo",
     "separando": "Separando",
+    "separacao": "Separação do produto",
     "pronto": "Pronto para envio",
+    "pronta_entrega": "Pronta entrega",
     "enviado": "Enviado",
+    "saiu_para_entrega": "Saiu para entrega",
     "cancelado": "Cancelado",
 }
 ORDER_TRANSITIONS = {
-    "novo": {"separando", "cancelado"},
-    "separando": {"pronto", "cancelado"},
-    "pronto": {"enviado", "cancelado"},
+    "novo": {"separando", "separacao", "cancelado"},
+    "separando": {"pronto", "pronta_entrega", "separacao", "cancelado"},
+    "separacao": {"pronta_entrega", "pronto", "cancelado"},
+    "pronto": {"enviado", "saiu_para_entrega", "cancelado"},
+    "pronta_entrega": {"saiu_para_entrega", "enviado", "cancelado"},
     "enviado": set(),
+    "saiu_para_entrega": set(),
     "cancelado": set(),
 }
+
+PAYMENT_METHODS = (
+    "PIX",
+    "Dinheiro",
+    "Cartão de Crédito",
+    "Cartão de Débito",
+    "Transferência",
+)
 
 
 @contextmanager
@@ -368,6 +384,118 @@ def publish_catalog():
         PUBLIC_DB_PATH.chmod(0o644)
 
 
+def migrate_order_payment_columns(connection):
+    payment_columns = {
+        "forma_pagamento_2": "TEXT NOT NULL DEFAULT ''",
+        "valor_pagamento_1": "REAL",
+        "valor_pagamento_2": "REAL",
+        "parcelas_cartao": (
+            "INTEGER NOT NULL DEFAULT 1 "
+            "CHECK (parcelas_cartao >= 1 AND parcelas_cartao <= 12)"
+        ),
+    }
+    existing = {
+        row["name"]
+        for row in connection.execute("PRAGMA table_info(pedidos)").fetchall()
+    }
+    for column, definition in payment_columns.items():
+        if column in existing:
+            continue
+        try:
+            connection.execute(
+                f"ALTER TABLE pedidos ADD COLUMN {column} {definition}"
+            )
+        except sqlite3.OperationalError:
+            existing = {
+                row["name"]
+                for row in connection.execute(
+                    "PRAGMA table_info(pedidos)"
+                ).fetchall()
+            }
+            if column not in existing:
+                raise
+        existing.add(column)
+
+
+def _ensure_order_status_constraint(connection):
+    table = connection.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'pedidos'"
+    ).fetchone()
+    if table is None:
+        return
+    sql = table["sql"] or ""
+    if "'separacao'" in sql:
+        return
+    connection.execute("PRAGMA foreign_keys = OFF")
+    connection.execute(
+        """
+        CREATE TABLE pedidos_nova (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            cliente TEXT NOT NULL CHECK (length(trim(cliente)) > 0),
+            contato TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL CHECK (
+                status IN (
+                    'novo', 'separando', 'separacao', 'pronto',
+                    'pronta_entrega', 'enviado', 'saiu_para_entrega',
+                    'cancelado'
+                )
+            ),
+            total REAL NOT NULL CHECK (total >= 0),
+            observacao TEXT NOT NULL DEFAULT '',
+            criado_em TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            endereco TEXT NOT NULL DEFAULT '',
+            ponto_referencia TEXT NOT NULL DEFAULT '',
+            cep TEXT NOT NULL DEFAULT '',
+            forma_pagamento TEXT NOT NULL DEFAULT 'A confirmar',
+            cliente_id INTEGER REFERENCES clientes(id),
+            pagamento_status TEXT NOT NULL DEFAULT 'Pendente',
+            parcelas INTEGER NOT NULL DEFAULT 1 CHECK (parcelas >= 1),
+            forma_pagamento_2 TEXT NOT NULL DEFAULT '',
+            valor_pagamento_1 REAL,
+            valor_pagamento_2 REAL,
+            parcelas_cartao INTEGER NOT NULL DEFAULT 1
+                CHECK (parcelas_cartao >= 1 AND parcelas_cartao <= 12)
+        )
+        """
+    )
+    columns = {
+        row["name"]
+        for row in connection.execute("PRAGMA table_info(pedidos)").fetchall()
+    }
+    selectable = [
+        "id", "cliente", "contato", "status", "total", "observacao", "criado_em",
+        "endereco", "ponto_referencia", "cep", "forma_pagamento", "cliente_id",
+        "pagamento_status", "parcelas", "forma_pagamento_2", "valor_pagamento_1",
+        "valor_pagamento_2", "parcelas_cartao",
+    ]
+    expressions = [
+        column if column in columns else {
+            "endereco": "''",
+            "ponto_referencia": "''",
+            "cep": "''",
+            "forma_pagamento": "'A confirmar'",
+            "cliente_id": "NULL",
+            "pagamento_status": "'Pendente'",
+            "parcelas": "1",
+            "forma_pagamento_2": "''",
+            "valor_pagamento_1": "NULL",
+            "valor_pagamento_2": "NULL",
+            "parcelas_cartao": "1",
+        }.get(column, "NULL")
+        for column in selectable
+    ]
+    connection.execute(
+        f"""
+        INSERT INTO pedidos_nova ({", ".join(selectable)})
+        SELECT {", ".join(expressions)}
+        FROM pedidos
+        """
+    )
+    connection.execute("DROP TABLE pedidos")
+    connection.execute("ALTER TABLE pedidos_nova RENAME TO pedidos")
+    connection.execute("PRAGMA foreign_keys = ON")
+
+
 def initialize_db():
     with get_connection() as connection:
         _initialize_catalog(connection)
@@ -385,6 +513,26 @@ def initialize_db():
                 password_hash TEXT NOT NULL,
                 criado_em TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
+            """
+        )
+        cliente_columns = {
+            row["name"]
+            for row in connection.execute("PRAGMA table_info(clientes)").fetchall()
+        }
+        if "observacoes" not in cliente_columns:
+            connection.execute(
+                "ALTER TABLE clientes ADD COLUMN observacoes TEXT NOT NULL DEFAULT ''"
+            )
+        if "consentimento_lgpd" not in cliente_columns:
+            connection.execute(
+                "ALTER TABLE clientes ADD COLUMN consentimento_lgpd "
+                "INTEGER NOT NULL DEFAULT 0 CHECK (consentimento_lgpd IN (0, 1))"
+            )
+        connection.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_clientes_telefone
+            ON clientes(telefone)
+            WHERE telefone <> ''
             """
         )
         connection.execute(
@@ -414,7 +562,11 @@ def initialize_db():
                 cliente TEXT NOT NULL CHECK (length(trim(cliente)) > 0),
                 contato TEXT NOT NULL DEFAULT '',
                 status TEXT NOT NULL CHECK (
-                    status IN ('novo', 'separando', 'pronto', 'enviado', 'cancelado')
+                    status IN (
+                        'novo', 'separando', 'separacao', 'pronto',
+                        'pronta_entrega', 'enviado', 'saiu_para_entrega',
+                        'cancelado'
+                    )
                 ),
                 total REAL NOT NULL CHECK (total >= 0),
                 observacao TEXT NOT NULL DEFAULT '',
@@ -459,6 +611,8 @@ def initialize_db():
                 "ALTER TABLE pedidos ADD COLUMN parcelas INTEGER "
                 "NOT NULL DEFAULT 1 CHECK (parcelas >= 1)"
             )
+        migrate_order_payment_columns(connection)
+        _ensure_order_status_constraint(connection)
         connection.execute(
             """
             CREATE TABLE IF NOT EXISTS itens_pedido (
@@ -511,6 +665,20 @@ def initialize_db():
                 sucesso INTEGER NOT NULL DEFAULT 0 CHECK (sucesso IN (0, 1)),
                 erro TEXT NOT NULL DEFAULT '',
                 criado_em TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS notificacoes_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                pedido_id INTEGER REFERENCES pedidos(id) ON DELETE CASCADE,
+                evento TEXT NOT NULL,
+                canal TEXT NOT NULL DEFAULT 'n8n',
+                status_http INTEGER,
+                payload_resumo TEXT NOT NULL DEFAULT '',
+                erro TEXT NOT NULL DEFAULT '',
+                timestamp TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
             """
         )
@@ -727,7 +895,17 @@ def normalize_phone(phone):
     return digits
 
 
-def register_customer(nome, email, telefone, endereco, cep, ponto_referencia, password):
+def register_customer(
+    nome,
+    email,
+    telefone,
+    endereco,
+    cep,
+    ponto_referencia,
+    password,
+    consentimento_lgpd=True,
+    observacoes="",
+):
     nome = nome.strip()
     email = email.strip().casefold()
     if not nome:
@@ -744,6 +922,12 @@ def register_customer(nome, email, telefone, endereco, cep, ponto_referencia, pa
         raise ValueError("Informe seu endereço completo.")
     if len(password) < 8:
         raise ValueError("A senha da conta precisa ter pelo menos 8 caracteres.")
+    if not isinstance(consentimento_lgpd, bool):
+        raise ValueError("Informe o consentimento de uso dos dados.")
+    if not consentimento_lgpd:
+        raise ValueError(
+            "Consentimento LGPD obrigatório: é necessário aceitar o uso dos dados."
+        )
 
     salt = secrets.token_bytes(16)
     password_hash = hashlib.pbkdf2_hmac(
@@ -755,8 +939,8 @@ def register_customer(nome, email, telefone, endereco, cep, ponto_referencia, pa
                 """
                 INSERT INTO clientes
                     (nome, email, telefone, endereco, cep, ponto_referencia,
-                     password_salt, password_hash)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                     password_salt, password_hash, consentimento_lgpd, observacoes)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     nome,
@@ -767,11 +951,15 @@ def register_customer(nome, email, telefone, endereco, cep, ponto_referencia, pa
                     ponto_referencia.strip(),
                     salt.hex(),
                     password_hash,
+                    1,
+                    observacoes.strip(),
                 ),
             )
         return cursor.lastrowid
     except sqlite3.IntegrityError as error:
-        raise ValueError("Já existe uma conta com este e-mail.") from error
+        raise ValueError(
+            "Já existe uma conta com este e-mail ou telefone."
+        ) from error
 
 
 def authenticate_customer(email, password):
@@ -780,7 +968,7 @@ def authenticate_customer(email, password):
         row = connection.execute(
             """
             SELECT id, nome, email, telefone, endereco, cep, ponto_referencia,
-                   password_salt, password_hash
+                   password_salt, password_hash, consentimento_lgpd, observacoes
             FROM clientes
             WHERE email = ?
             """,
@@ -800,7 +988,8 @@ def get_customer_by_id(customer_id):
     with get_connection() as connection:
         row = connection.execute(
             """
-            SELECT id, nome, email, telefone, endereco, cep, ponto_referencia
+            SELECT id, nome, email, telefone, endereco, cep, ponto_referencia,
+                   consentimento_lgpd, observacoes
             FROM clientes
             WHERE id = ?
             """,
@@ -817,6 +1006,7 @@ def list_customers():
                 """
                 SELECT c.id, c.nome, c.email, c.telefone, c.endereco, c.cep,
                        c.ponto_referencia, c.criado_em,
+                       c.consentimento_lgpd, c.observacoes,
                        COUNT(p.id) AS quantidade_pedidos,
                        COALESCE(SUM(p.total), 0) AS total_pedidos
                 FROM clientes AS c
@@ -828,6 +1018,99 @@ def list_customers():
         ]
 
 
+def validate_payment_details(
+    total,
+    forma_pagamento=None,
+    forma_pagamento_2="",
+    valor_pagamento_1=None,
+    valor_pagamento_2=None,
+    parcelas_cartao=1,
+    formas_pagamento=None,
+):
+    total = round(float(total), 2)
+    if formas_pagamento is not None:
+        normalized = []
+        for item in formas_pagamento:
+            if isinstance(item, dict):
+                method = item.get("forma") or item.get("forma_pagamento")
+                amount = item.get("valor") or item.get("valor_pagamento")
+                installments = item.get("parcelas", parcelas_cartao)
+            else:
+                method = item
+                amount = None
+                installments = parcelas_cartao
+            normalized.append((method, amount, installments))
+        if len(normalized) > 2:
+            raise ValueError("O pedido pode ter no máximo duas formas de pagamento.")
+        if not normalized or not normalized[0][0]:
+            raise ValueError("Selecione pelo menos uma forma de pagamento.")
+        forma_pagamento = normalized[0][0]
+        forma_pagamento_2 = normalized[1][0] if len(normalized) == 2 else ""
+        valor_pagamento_1 = normalized[0][1]
+        valor_pagamento_2 = normalized[1][1] if len(normalized) == 2 else None
+        if len(normalized) == 1:
+            parcelas_cartao = normalized[0][2]
+        elif "Cartão de Crédito" in (
+            normalized[0][0],
+            normalized[1][0],
+        ):
+            parcelas_cartao = next(
+                (item[2] for item in normalized if item[0] == "Cartão de Crédito"),
+                parcelas_cartao,
+            )
+
+    if not forma_pagamento or forma_pagamento == "A confirmar":
+        raise ValueError("Selecione pelo menos uma forma de pagamento.")
+    if forma_pagamento not in PAYMENT_METHODS:
+        raise ValueError("Forma de pagamento principal inválida.")
+    if forma_pagamento_2:
+        if forma_pagamento_2 not in PAYMENT_METHODS:
+            raise ValueError("Forma de pagamento secundária inválida.")
+        if forma_pagamento_2 == forma_pagamento:
+            raise ValueError("As duas formas de pagamento devem ser diferentes.")
+    elif valor_pagamento_2 is not None:
+        raise ValueError("Informe a segunda forma antes do segundo valor.")
+
+    if forma_pagamento_2:
+        if valor_pagamento_1 is None or valor_pagamento_2 is None:
+            raise ValueError("Informe o valor de cada forma de pagamento.")
+        amount_1 = round(float(valor_pagamento_1), 2)
+        amount_2 = round(float(valor_pagamento_2), 2)
+        if amount_1 <= 0 or amount_2 <= 0:
+            raise ValueError("Os valores das formas de pagamento devem ser positivos.")
+        if round(amount_1 + amount_2, 2) != total:
+            raise ValueError(
+                f"A soma dos pagamentos deve ser R$ {total:.2f}."
+            )
+    else:
+        amount_1 = (
+            round(float(valor_pagamento_1), 2)
+            if valor_pagamento_1 is not None
+            else total
+        )
+        amount_2 = None
+        if amount_1 <= 0 or round(amount_1, 2) != total:
+            raise ValueError(
+                f"O valor da forma de pagamento deve ser R$ {total:.2f}."
+            )
+
+    if "Cartão de Crédito" in (forma_pagamento, forma_pagamento_2):
+        if not isinstance(parcelas_cartao, int) or not 1 <= parcelas_cartao <= 12:
+            raise ValueError("Informe de 1 a 12 parcelas no cartão de crédito.")
+    else:
+        parcelas_cartao = 1
+
+    return {
+        "forma_pagamento": forma_pagamento,
+        "forma_pagamento_2": forma_pagamento_2,
+        "valor_pagamento_1": round(float(amount_1), 2),
+        "valor_pagamento_2": (
+            round(float(amount_2), 2) if amount_2 is not None else None
+        ),
+        "parcelas_cartao": int(parcelas_cartao),
+    }
+
+
 def create_order(
     cliente,
     contato,
@@ -836,10 +1119,15 @@ def create_order(
     endereco="",
     ponto_referencia="",
     cep="",
-    forma_pagamento="A confirmar",
+    forma_pagamento=None,
     cliente_id=None,
     pagamento_status="Pendente",
     parcelas=1,
+    forma_pagamento_2="",
+    valor_pagamento_1=None,
+    valor_pagamento_2=None,
+    parcelas_cartao=1,
+    formas_pagamento=None,
 ):
     if not cliente.strip():
         raise ValueError("Informe o nome do cliente.")
@@ -876,13 +1164,23 @@ def create_order(
                 (sabao_id, product["nome"], quantidade, product["preco"])
             )
 
+        pagamento = validate_payment_details(
+            total,
+            forma_pagamento=forma_pagamento,
+            forma_pagamento_2=forma_pagamento_2,
+            valor_pagamento_1=valor_pagamento_1,
+            valor_pagamento_2=valor_pagamento_2,
+            parcelas_cartao=parcelas_cartao,
+            formas_pagamento=formas_pagamento,
+        )
         cursor = connection.execute(
             """
             INSERT INTO pedidos
                 (cliente, contato, status, total, observacao, endereco,
                  ponto_referencia, cep, forma_pagamento, cliente_id,
-                 pagamento_status, parcelas)
-            VALUES (?, ?, 'novo', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 pagamento_status, parcelas, forma_pagamento_2,
+                 valor_pagamento_1, valor_pagamento_2, parcelas_cartao)
+            VALUES (?, ?, 'novo', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 cliente.strip(),
@@ -892,10 +1190,14 @@ def create_order(
                 endereco.strip(),
                 ponto_referencia.strip(),
                 cep.strip(),
-                forma_pagamento.strip() or "A confirmar",
+                pagamento["forma_pagamento"],
                 cliente_id,
                 pagamento_status.strip() or "Pendente",
                 int(parcelas),
+                pagamento["forma_pagamento_2"],
+                pagamento["valor_pagamento_1"],
+                pagamento["valor_pagamento_2"],
+                pagamento["parcelas_cartao"],
             ),
         )
         pedido_id = cursor.lastrowid
@@ -926,6 +1228,10 @@ def create_order(
         "Seu pedido foi recebido pela Saboaria Artesanal. "
         "Use sua conta para acompanhar o andamento.",
     )
+    try:
+        dispatch_n8n_event(pedido_id, "pedido_confirmado")
+    except Exception:
+        pass
     return pedido_id
 
 
@@ -936,6 +1242,8 @@ def list_orders():
             SELECT p.id, p.cliente, p.contato, p.status, p.total, p.observacao,
                    p.endereco, p.ponto_referencia, p.cep, p.forma_pagamento,
                    p.pagamento_status, p.parcelas, p.cliente_id, p.criado_em,
+                   p.forma_pagamento_2, p.valor_pagamento_1,
+                   p.valor_pagamento_2, p.parcelas_cartao,
                    i.sabao_id, i.nome_produto, i.quantidade,
                    i.preco_unitario
             FROM pedidos AS p
@@ -961,11 +1269,16 @@ def list_orders():
                 "forma_pagamento": row["forma_pagamento"],
                 "pagamento_status": row["pagamento_status"],
                 "parcelas": row["parcelas"],
+                "forma_pagamento_2": row["forma_pagamento_2"],
+                "valor_pagamento_1": row["valor_pagamento_1"],
+                "valor_pagamento_2": row["valor_pagamento_2"],
+                "parcelas_cartao": row["parcelas_cartao"],
                 "cliente_id": row["cliente_id"],
                 "criado_em": row["criado_em"],
-                "forma_pagamento": row["forma_pagamento"],
-                "pagamento_status": row["pagamento_status"],
-                "parcelas": row["parcelas"],
+                "forma_pagamento_2": row["forma_pagamento_2"],
+                "valor_pagamento_1": row["valor_pagamento_1"],
+                "valor_pagamento_2": row["valor_pagamento_2"],
+                "parcelas_cartao": row["parcelas_cartao"],
                 "itens": [],
             },
         )
@@ -991,7 +1304,9 @@ def get_order_tracking(pedido_id, contato):
         row = connection.execute(
             """
             SELECT id, cliente, contato, status, total, criado_em,
-                   forma_pagamento, pagamento_status, parcelas
+                   forma_pagamento, pagamento_status, parcelas,
+                   forma_pagamento_2, valor_pagamento_1,
+                   valor_pagamento_2, parcelas_cartao
             FROM pedidos
             WHERE id = ?
             """,
@@ -1040,23 +1355,56 @@ def get_customer_orders(customer_id):
     ]
 
 
-def update_order_payment(pedido_id, forma_pagamento, pagamento_status, parcelas):
-    if forma_pagamento not in (
-        "A confirmar", "PIX", "Dinheiro", "Cartão na entrega", "Cartão"
-    ):
+def update_order_payment(
+    pedido_id,
+    forma_pagamento,
+    pagamento_status,
+    parcelas,
+    forma_pagamento_2="",
+    valor_pagamento_1=None,
+    valor_pagamento_2=None,
+    parcelas_cartao=1,
+):
+    if forma_pagamento not in (*PAYMENT_METHODS, "Cartão"):
         raise ValueError("Forma de pagamento inválida.")
     if pagamento_status not in ("Pendente", "Pago", "Cancelado"):
         raise ValueError("Status de pagamento inválido.")
     if not isinstance(parcelas, int) or parcelas < 1 or parcelas > 24:
         raise ValueError("Informe de 1 a 24 parcelas.")
     with get_connection() as connection:
+        order = connection.execute(
+            "SELECT total FROM pedidos WHERE id = ?", (pedido_id,)
+        ).fetchone()
+        if order is None:
+            raise ValueError("Pedido não encontrado.")
+        if forma_pagamento == "Cartão":
+            forma_pagamento = "Cartão de Crédito"
+        pagamento = validate_payment_details(
+            order["total"],
+            forma_pagamento=forma_pagamento,
+            forma_pagamento_2=forma_pagamento_2,
+            valor_pagamento_1=valor_pagamento_1,
+            valor_pagamento_2=valor_pagamento_2,
+            parcelas_cartao=parcelas_cartao,
+        )
         cursor = connection.execute(
             """
             UPDATE pedidos
-            SET forma_pagamento = ?, pagamento_status = ?, parcelas = ?
+            SET forma_pagamento = ?, pagamento_status = ?, parcelas = ?,
+                forma_pagamento_2 = ?, valor_pagamento_1 = ?,
+                valor_pagamento_2 = ?, parcelas_cartao = ?
             WHERE id = ?
             """,
-            (forma_pagamento, pagamento_status, parcelas, pedido_id),
+            (
+                pagamento["forma_pagamento"],
+                pagamento_status,
+                parcelas,
+                pagamento["forma_pagamento_2"],
+                pagamento["valor_pagamento_1"],
+                pagamento["valor_pagamento_2"],
+                pagamento["parcelas_cartao"],
+                pedido_id,
+            ),
         )
         if cursor.rowcount == 0:
             raise ValueError("Pedido não encontrado.")
@@ -1132,6 +1480,125 @@ def list_notifications(limit=100):
         ]
 
 
+def _n8n_payload(pedido_id, evento):
+    with get_connection() as connection:
+        pedido = connection.execute(
+            """
+            SELECT p.id, p.cliente, p.contato, p.status, p.total,
+                   p.observacao, p.criado_em, p.forma_pagamento,
+                   p.forma_pagamento_2, p.valor_pagamento_1,
+                   p.valor_pagamento_2, p.parcelas_cartao, c.email
+            FROM pedidos AS p
+            LEFT JOIN clientes AS c ON c.id = p.cliente_id
+            WHERE p.id = ?
+            """,
+            (pedido_id,),
+        ).fetchone()
+        if pedido is None:
+            raise ValueError("Pedido não encontrado.")
+        itens = connection.execute(
+            """
+            SELECT nome_produto, quantidade, preco_unitario
+            FROM itens_pedido
+            WHERE pedido_id = ?
+            ORDER BY id
+            """,
+            (pedido_id,),
+        ).fetchall()
+    return {
+        "evento": evento,
+        "pedido": {
+            "id": pedido["id"],
+            "status": pedido["status"],
+            "total": pedido["total"],
+            "criado_em": pedido["criado_em"],
+            "observacao": pedido["observacao"],
+            "pagamento": {
+                "forma_1": pedido["forma_pagamento"],
+                "valor_1": pedido["valor_pagamento_1"],
+                "forma_2": pedido["forma_pagamento_2"] or None,
+                "valor_2": pedido["valor_pagamento_2"],
+                "parcelas_cartao": pedido["parcelas_cartao"],
+            },
+        },
+        "cliente": {
+            "nome": pedido["cliente"],
+            "telefone": pedido["contato"],
+            "email": pedido["email"] or "",
+        },
+        "itens": [
+            {
+                "nome": item["nome_produto"],
+                "quantidade": item["quantidade"],
+                "preco_unitario": item["preco_unitario"],
+            }
+            for item in itens
+        ],
+    }
+
+
+def dispatch_n8n_event(pedido_id, evento):
+    payload = _n8n_payload(pedido_id, evento)
+    result = send_n8n_event(evento, payload)
+    payload_resumo = json.dumps(
+        {
+            "evento": evento,
+            "pedido_id": pedido_id,
+            "cliente": payload["cliente"]["nome"],
+            "itens": len(payload["itens"]),
+        },
+        ensure_ascii=False,
+    )
+    with get_connection() as connection:
+        connection.execute(
+            """
+            INSERT INTO notificacoes_log
+                (pedido_id, evento, canal, status_http, payload_resumo, erro)
+            VALUES (?, ?, 'n8n', ?, ?, ?)
+            """,
+            (
+                pedido_id,
+                evento,
+                result.get("status_http"),
+                payload_resumo,
+                result.get("error", ""),
+            ),
+        )
+    return result
+
+
+def list_n8n_notifications(limit=100):
+    with get_connection() as connection:
+        return [
+            dict(row)
+            for row in connection.execute(
+                """
+                SELECT id, pedido_id, evento, canal, status_http,
+                       payload_resumo, erro, timestamp
+                FROM notificacoes_log
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        ]
+
+
+def resend_n8n_event(log_id):
+    with get_connection() as connection:
+        row = connection.execute(
+            """
+            SELECT pedido_id, evento
+            FROM notificacoes_log
+            WHERE id = ?
+            """,
+            (log_id,),
+        ).fetchone()
+    if row is None:
+        raise ValueError("Registro de notificação não encontrado.")
+    return dispatch_n8n_event(row["pedido_id"], row["evento"])
+
+
 def update_order_status(pedido_id, novo_status):
     if novo_status not in ORDER_STATUSES:
         raise ValueError("Status de pedido inválido.")
@@ -1182,8 +1649,11 @@ def update_order_status(pedido_id, novo_status):
         )
     status_messages = {
         "separando": "Seu pedido está sendo separado.",
+        "separacao": "Seu pedido está na separação do produto.",
         "pronto": "Seu pedido está pronto para envio.",
+        "pronta_entrega": "Seu pedido está pronto para entrega.",
         "enviado": "Seu pedido foi enviado.",
+        "saiu_para_entrega": "Seu pedido saiu para entrega.",
         "cancelado": "Seu pedido foi cancelado.",
     }
     send_order_notification(
@@ -1191,6 +1661,20 @@ def update_order_status(pedido_id, novo_status):
         f"Pedido #{pedido_id}: {ORDER_STATUSES[novo_status]}",
         status_messages.get(novo_status, "O status do seu pedido foi atualizado."),
     )
+    n8n_event = {
+        "separando": "separacao",
+        "separacao": "separacao",
+        "pronto": "pronta_entrega",
+        "pronta_entrega": "pronta_entrega",
+        "enviado": "saiu_para_entrega",
+        "saiu_para_entrega": "saiu_para_entrega",
+        "cancelado": "cancelado",
+    }.get(novo_status)
+    if n8n_event:
+        try:
+            dispatch_n8n_event(pedido_id, n8n_event)
+        except Exception:
+            pass
 
 
 def add_finance_entry(

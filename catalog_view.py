@@ -342,10 +342,16 @@ def render_catalog():
                     nova_senha_confirmacao = st.text_input(
                         "Repita a senha", type="password"
                     )
+                    consentimento_lgpd = st.checkbox(
+                        "Autorizo o uso dos meus dados para cadastro, pedidos e "
+                        "comunicações sobre minhas compras."
+                    )
                     cadastrar = st.form_submit_button("Criar conta")
                 if cadastrar:
                     if nova_senha != nova_senha_confirmacao:
                         st.error("As senhas não conferem.")
+                    elif not consentimento_lgpd:
+                        st.error("É necessário autorizar o uso dos dados.")
                     else:
                         try:
                             cliente_id = register_customer(
@@ -356,6 +362,7 @@ def render_catalog():
                                 novo_cep,
                                 novo_referencia,
                                 nova_senha,
+                                consentimento_lgpd=True,
                             )
                         except ValueError as error:
                             st.error(str(error))
