@@ -45,6 +45,9 @@ def apply_app_styles():
             color: #68766d !important;
             opacity: 1;
         }
+        [data-testid="stNumberInput"] {
+            max-width: 220px;
+        }
         [data-testid="stImage"] img {
             display: block;
             width: 100%;
@@ -91,6 +94,40 @@ def apply_app_styles():
                 flex: 0 0 auto;
                 white-space: nowrap;
             }
+            button, [role="button"], [data-testid="stFormSubmitButton"] button {
+                min-height: 44px !important;
+                width: 100%;
+            }
+            [data-testid="stDataFrame"] {
+                max-width: 100%;
+                overflow-x: auto;
+            }
+            [data-testid="stHorizontalBlock"],
+            [data-testid="stForm"],
+            [data-testid="stExpander"] {
+                max-width: 100%;
+            }
+        }
+        @media (min-width: 361px) and (max-width: 430px) {
+            .block-container { padding-left: .75rem !important; padding-right: .75rem !important; }
+            h1 { font-size: 1.75rem !important; }
+            h2 { font-size: 1.35rem !important; }
+            [data-testid="stNumberInput"] { max-width: 100%; }
+        }
+        @media (max-width: 360px) {
+            .block-container { padding-left: .5rem !important; padding-right: .5rem !important; }
+            h1 { font-size: 1.55rem !important; }
+            h2 { font-size: 1.25rem !important; }
+        }
+        @media (min-width: 768px) and (max-width: 900px) {
+            .block-container { max-width: 760px; padding-left: 1.25rem; padding-right: 1.25rem; }
+            [data-testid="stHorizontalBlock"] > [data-testid="column"] {
+                flex: 1 1 calc(50% - .75rem) !important;
+            }
+        }
+        @media (min-width: 1366px) {
+            .block-container { max-width: 1180px; }
+            button, [role="button"] { min-height: 40px; }
         }
         </style>
         """,
